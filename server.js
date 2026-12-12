@@ -152,7 +152,14 @@ const server = http.createServer(async (req, res) => {
     if (fmt === 'clash') { headers['content-type'] = 'text/yaml; charset=utf-8'; body = clashConfig(nodes, host); }
     else if (fmt === 'singbox') { headers['content-type'] = 'application/json; charset=utf-8'; body = singboxConfig(nodes, host); }
     else {
-      const links = nodes.map((n) => vlessLink(n, host)).join('\n');
+      const xhLinks = nodes.map((n) => {
+        const q = n.tls
+          ? { encryption: 'none', security: 'tls', sni: host, fp: 'chrome', type: 'xhttp', host, path: '/xh', mode: 'packet-up' }
+          : { encryption: 'none', security: 'none', type: 'xhttp', host, path: '/xh', mode: 'packet-up' };
+        const server = net.isIPv6(n.server) ? `[${n.server}]` : n.server;
+        return `vless://${UUID}@${server}:${n.port}?${new URLSearchParams(q)}#${encodeURIComponent(n.name + '-xh')}`;
+      });
+      const links = nodes.map((n) => vlessLink(n, host)).concat(xhLinks).join('\n');
       headers['content-type'] = 'text/plain; charset=utf-8';
       body = fmt === 'raw' ? links + '\n' : Buffer.from(links).toString('base64');
     }
@@ -160,6 +167,7 @@ const server = http.createServer(async (req, res) => {
     res.end(body);
     return;
   }
+  if (url.pathname.startsWith('/xh/')) { handleXhttp(req, res, url); return; }
   if (url.pathname === '/healthz') {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('ok');
@@ -273,6 +281,114 @@ function handleVless(ws, early) {
   };
   if (early) start(early);
   else ws.once('message', (m) => start(Buffer.from(m)));
+}
+
+
+// ---------- XHTTP (packet-up / stream-up) ----------
+// 平台边缘剥掉 WS Upgrade 头时走纯 HTTP：POST 上传分片 + GET 下载流。
+const XH_PATH = '/xh';
+const xhSessions = new Map();
+
+function xhSession(sid) {
+  let s = xhSessions.get(sid);
+  if (!s) {
+    s = { sid, headerBuf: Buffer.alloc(0), started: false, remote: null,
+          downloadRes: null, queue: [], nextSeq: 0, pending: new Map(),
+          respSent: false, resp: null, dead: false, timer: null };
+    xhSessions.set(sid, s);
+    s.timer = setTimeout(() => xhClose(s), 120000);
+  }
+  return s;
+}
+function xhClose(s) {
+  if (s.dead) return; s.dead = true;
+  clearTimeout(s.timer);
+  xhSessions.delete(s.sid);
+  if (s.remote) s.remote.destroy();
+  if (s.downloadRes && !s.downloadRes.writableEnded) s.downloadRes.end();
+}
+function xhDownload(s, data) {
+  if (s.dead) return;
+  if (!s.respSent) { data = Buffer.concat([s.resp, data]); s.respSent = true; }
+  if (s.downloadRes && !s.downloadRes.writableEnded) s.downloadRes.write(data);
+  else s.queue.push(data);
+}
+function xhFeed(s, data) {
+  if (s.dead || !data.length) return;
+  if (!s.started) {
+    s.headerBuf = Buffer.concat([s.headerBuf, data]);
+    const h = parseHeader(s.headerBuf);
+    if (!h) return;
+    if (h.error || h.cmd !== 1) { xhClose(s); return; }
+    s.started = true;
+    s.resp = Buffer.from([h.version, 0]);
+    const rest = h.rest;
+    s.remote = net.connect({ host: h.host, port: h.port }, () => {
+      if (rest.length) s.remote.write(rest);
+      // flush buffered upload that arrived while connecting
+      if (s.connectBuf && s.connectBuf.length) { s.remote.write(s.connectBuf); s.connectBuf = null; }
+    });
+    s.remote.setNoDelay(true);
+    s.remote.on('data', (d) => xhDownload(s, d));
+    s.remote.on('end', () => xhClose(s));
+    s.remote.on('error', () => xhClose(s));
+    return;
+  }
+  if (s.remote && s.remote.writable) {
+    if (s.remote.connecting) s.connectBuf = Buffer.concat([s.connectBuf || Buffer.alloc(0), data]);
+    else s.remote.write(data);
+  }
+}
+function handleXhttp(req, res, url) {
+  const parts = url.pathname.split('/').filter(Boolean); // ['xh', sid, seq?]
+  if (parts.length < 2) { res.writeHead(404); res.end(); return true; }
+  const sid = parts[1];
+  const s = xhSession(sid);
+  if (req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/octet-stream',
+      'cache-control': 'no-store', 'x-accel-buffering': 'no' });
+    if (res.flushHeaders) res.flushHeaders();
+    s.downloadRes = res;
+    for (const d of s.queue) res.write(d);
+    s.queue = [];
+    req.on('close', () => setTimeout(() => xhClose(s), 3000));
+    return true;
+  }
+  if (req.method === 'POST') {
+    const chunks = [];
+    req.on('data', (c) => {
+      if (parts.length >= 3) chunks.push(c);      // packet-up: buffer whole chunk
+      else xhFeed(s, c);                          // stream-up: feed as it arrives
+    });
+    req.on('end', () => {
+      if (parts.length >= 3) {
+        const seq = parseInt(parts[2], 10);
+        if (!Number.isNaN(seq)) {
+          s.pending.set(seq, Buffer.concat(chunks));
+          while (s.pending.has(s.nextSeq)) {
+            xhFeed(s, s.pending.get(s.nextSeq));
+            s.pending.delete(s.nextSeq);
+            s.nextSeq++;
+          }
+        }
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('ok');
+      } else {
+        // stream-up: this response is the download stream
+        res.writeHead(200, { 'content-type': 'application/octet-stream',
+          'cache-control': 'no-store', 'x-accel-buffering': 'no' });
+        if (res.flushHeaders) res.flushHeaders();
+        s.downloadRes = res;
+        for (const d of s.queue) res.write(d);
+        s.queue = [];
+        req.on('close', () => setTimeout(() => xhClose(s), 3000));
+      }
+    });
+    req.on('error', () => { try { res.end(); } catch {} });
+    return true;
+  }
+  res.writeHead(405); res.end();
+  return true;
 }
 
 server.listen(PORT, '0.0.0.0', () => {
